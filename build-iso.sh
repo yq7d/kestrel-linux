@@ -62,6 +62,8 @@ MOTD
 
 [[ ${PREP_ONLY:-0} == 1 ]] && { msg "profile ready at $P (PREP_ONLY, skipping mkarchiso)"; exit 0; }
 msg "building ISO (needs sudo)"
+# mkarchiso skips stages that have markers in its work dir; stale ones would ship an old airootfs
+sudo rm -rf "$WORK/iso"
 sudo mkarchiso -v -r -w "$WORK/iso" -o "$OUT" "$P"
 msg "done:"
 ls -lh "$OUT"/*.iso
