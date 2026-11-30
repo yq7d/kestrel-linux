@@ -1,0 +1,68 @@
+#!/bin/bash
+set -euo pipefail
+ROOT=/var/lib/kestrel/debian
+EXPORTS=/var/lib/kestrel/exports
+BIN=/opt/kestrel/debian/bin
+APPS=/usr/local/share/applications
+ICONS=/usr/local/share/icons/hicolor
+PIXMAPS=/usr/local/share/pixmaps
+
+[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+mkdir -p "$EXPORTS" "$BIN" "$APPS" "$ICONS" "$PIXMAPS"
+
+unexport() {
+  local list=$EXPORTS/$1.list
+  [[ -f $list ]] || return 0
+  while IFS= read -r f; do rm -f -- "$f"; done < "$list"
+  rm -f "$list"
+}
+
+refresh() {
+  command -v update-desktop-database >/dev/null && update-desktop-database -q "$APPS" || true
+  command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -qtf "$ICONS" 2>/dev/null || true
+}
+
+if [[ ${1:-} == --remove ]]; then
+  shift
+  for p in "$@"; do unexport "$p"; done
+  refresh
+  exit 0
+fi
+
+for pkg in "$@"; do
+  unexport "$pkg"
+  files=$(/usr/lib/kestrel/deb-run --root dpkg-query -L "$pkg" 2>/dev/null) || { echo "deb-export: $pkg not installed" >&2; continue; }
+  list=$EXPORTS/$pkg.list
+  : > "$list"
+  n=0
+  while IFS= read -r f; do
+    case $f in
+      /usr/bin/*|/usr/games/*|/usr/sbin/*|/bin/*|/sbin/*)
+        [[ -f $ROOT$f || -L $ROOT$f ]] || continue
+        name=${f##*/}
+        printf '#!/bin/sh\n# Debian package: %s\nexec /usr/lib/kestrel/deb-run %q "$@"\n' "$pkg" "$f" > "$BIN/$name"
+        chmod 755 "$BIN/$name"
+        echo "$BIN/$name" >> "$list"; n=$((n+1)) ;;
+      /usr/share/applications/*.desktop)
+        [[ -f $ROOT$f ]] || continue
+        dest=$APPS/debian-${f##*/}
+        sed -E \
+          -e "s#^(Exec|TryExec)=(/usr)?/s?bin/#\1=$BIN/#" \
+          -e "s#^(Exec|TryExec)=/usr/games/#\1=$BIN/#" \
+          -e "s#^(Exec|TryExec)=env ((\S+=\S+ )*)([^/ ][^ ]*)#\1=env \2$BIN/\4#" \
+          -e "/^(Exec|TryExec)=(\/|env )/! s#^(Exec|TryExec)=([^ ]+)#\1=$BIN/\2#" \
+          "$ROOT$f" > "$dest"
+        echo "$dest" >> "$list" ;;
+      /usr/share/icons/hicolor/*)
+        [[ -f $ROOT$f ]] || continue
+        dest=$ICONS/${f#/usr/share/icons/hicolor/}
+        mkdir -p "$(dirname "$dest")"; cp -f "$ROOT$f" "$dest"
+        echo "$dest" >> "$list" ;;
+      /usr/share/pixmaps/*)
+        [[ -f $ROOT$f ]] || continue
+        cp -f "$ROOT$f" "$PIXMAPS/"; echo "$PIXMAPS/${f##*/}" >> "$list" ;;
+    esac
+  done <<< "$files"
+  echo ":: exported $pkg ($n command(s))"
+done
+refresh

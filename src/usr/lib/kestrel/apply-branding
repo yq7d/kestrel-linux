@@ -1,0 +1,4 @@
+#!/bin/sh
+cp -f /usr/lib/kestrel/os-release /etc/os-release
+cp -f /usr/lib/kestrel/os-release /usr/lib/os-release
+printf 'Kestrel Linux \\r (\\l)\n\n' > /etc/issue

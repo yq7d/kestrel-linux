@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = '1.0.0'
+AUR_URL = 'https://aur.archlinux.org'
+DEB_ROOT = Path('/var/lib/kestrel/debian')
+DEB_EXPORTS = Path('/var/lib/kestrel/exports')
+PACMAN = '/usr/bin/pacman'
+LIBEXEC = Path(os.environ.get('KES_LIBEXEC', '/usr/lib/kestrel'))
+CACHE = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'kes'
+
+TTY = sys.stdout.isatty()
+
+def c(code, s):
+    return f'\033[{code}m{s}\033[0m' if TTY else s
+
+TAG = {'arch': c('1;36', 'arch'), 'aur': c('1;35', 'aur '), 'deb': c('1;31', 'deb ')}
+ARROW = c('1;33', '::')
+
+def say(msg):
+    print(f'{c("38;5;166", "kes")} {ARROW} {msg}')
+
+def warn(msg):
+    print(f'{c("1;33", "kes")} {ARROW} {msg}', file=sys.stderr)
+
+def die(msg, code=1):
+    print(f'{c("1;31", "kes")} {ARROW} {msg}', file=sys.stderr)
+    sys.exit(code)
+
+def run(cmd, check=True, quiet=False, **kw):
+    if quiet:
+        kw.setdefault('stdout', subprocess.DEVNULL)
+        kw.setdefault('stderr', subprocess.DEVNULL)
+    r = subprocess.run(cmd, **kw)
+    if check and r.returncode != 0:
+        die(f'command failed ({r.returncode}): {" ".join(map(str, cmd))}')
+    return r
+
+def out(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+def root(cmd):
+    return cmd if os.geteuid() == 0 else ['sudo'] + cmd
+
+def ask(prompt, default=True, noconfirm=False):
+    if noconfirm:
+        return default
+    hint = '[Y/n]' if default else '[y/N]'
+    try:
+        a = input(f'{ARROW} {prompt} {hint} ').strip().lower()
+    except EOFError:
+        return default
+    return default if not a else a.startswith('y')
+
+def depname(dep):
+    return re.split(r'[<>=:]', dep, 1)[0].strip()
+
+def arch_has(name):
+    """True if pacman can resolve this from the sync repos (handles provides/groups)."""
+    rc, _ = out([PACMAN, '-Sp', '--print-format', '%n', name])
+    return rc == 0
+
+def installed(name):
+    rc, _ = out([PACMAN, '-Qq', name])
+    return rc == 0
+
+def satisfied(dep):
+    rc, _ = out([PACMAN, '-T', dep])
+    return rc == 0
+
+_aur_cache = {}
+
+def aur_rpc(path, params=None):
+    url = f'{AUR_URL}/rpc/v5/{path}'
+    if params:
+        url += '?' + urllib.parse.urlencode(params, doseq=True)
+    req = urllib.request.Request(url, headers={'User-Agent': f'kes/{VERSION}'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.load(r)
+    except Exception as e:
+        warn(f'AUR unreachable ({e})')
+        return []
+    if data.get('type') == 'error':
+        warn(f'AUR: {data.get("error")}')
+        return []
+    return data.get('results', [])
+
+def aur_info(names):
+    want = [n for n in names if n not in _aur_cache]
+    for i in range(0, len(want), 150):
+        chunk = want[i:i + 150]
+        for r in aur_rpc('info', {'arg[]': chunk}):
+            _aur_cache[r['Name']] = r
+        for n in chunk:
+            _aur_cache.setdefault(n, None)
+    return {n: _aur_cache.get(n) for n in names}
+
+def aur_provider(dep):
+    """Find an AUR package that provides `dep` when no package has that exact name."""
+    hits = aur_rpc(f'search/{urllib.parse.quote(dep)}', {'by': 'provides'})
+    if not hits:
+        return None
+    hits.sort(key=lambda r: (r['Name'] != dep, -(r.get('NumVotes') or 0)))
+    return aur_info([hits[0]['Name']])[hits[0]['Name']]
+
+def aur_resolve(targets):
+    """Return AUR packages to build, dependencies first: [(info, is_dependency)]."""
+    order, seen = [], set()
+
+    def visit(name, as_dep):
+        info = aur_info([name])[name] or aur_provider(name)
+        if not info:
+            die(f'dependency "{name}" not found in the repos or the AUR')
+        if info['Name'] in seen:
+            return
+        seen.add(info['Name'])
+        for d in info.get('Depends', []) + info.get('MakeDepends', []) + info.get('CheckDepends', []):
+            n = depname(d)
+            if satisfied(d) or arch_has(n):
+                continue
+            visit(n, True)
+        order.append((info, as_dep))
+
+    for t in targets:
+        visit(t, False)
+    return order
+
+def aur_build(order, noconfirm=False):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    built = set()
+    for info, as_dep in order:
+        base = info.get('PackageBase') or info['Name']
+        if base in built:
+            continue
+        built.add(base)
+        d = CACHE / 'aur' / base
+        if (d / '.git').exists():
+            run(['git', '-C', str(d), 'reset', '--hard', '-q'])
+            run(['git', '-C', str(d), 'pull', '--ff-only', '-q'])
+        else:
+            d.parent.mkdir(parents=True, exist_ok=True)
+            run(['git', 'clone', '-q', f'{AUR_URL}/{base}.git', str(d)])
+        say(f'{TAG["aur"]} building {c("1", base)} {info["Version"]}' + (' (dependency)' if as_dep else ''))
+        if not noconfirm and ask(f'review PKGBUILD for {base}?', default=False):
+            run([os.environ.get('PAGER', 'less'), str(d / 'PKGBUILD')], check=False)
+            if not ask(f'build and install {base}?'):
+                die('aborted')
+        cmd = ['makepkg', '-si', '--needed']
+        if as_dep:
+            cmd.append('--asdeps')
+        if noconfirm:
+            cmd.append('--noconfirm')
+        run(cmd, cwd=d, env={**os.environ, 'PACMAN': PACMAN})
+
+def deb_ready():
+    return (DEB_ROOT / 'usr/bin/apt-get').exists()
+
+def deb_run(cmd, as_root=False):
+    base = [str(LIBEXEC / 'deb-run')]
+    if as_root:
+        return root(base + ['--root'] + cmd)
+    return base + cmd
+
+def deb_has(name):
+    if not deb_ready():
+        return False
+    rc, o = out(deb_run(['apt-cache', 'show', '--no-all-versions', name]))
+    return rc == 0 and 'Package:' in o
+
+def deb_installed(name):
+    if not deb_ready():
+        return False
+    rc, o = out(deb_run(['dpkg-query', '-W', '-f=${Status}', name]))
+    return rc == 0 and 'install ok installed' in o
+
+def deb_init(noconfirm=False):
+    if deb_ready():
+        return
+    say('the Debian layer is not set up yet (one-time download, ~120 MB)')
+    if not ask('set up the Debian layer now?', noconfirm=noconfirm):
+        die('Debian packages need the Debian layer: run "kes debian init"')
+    run(root([str(LIBEXEC / 'deb-init')]))
+
+def deb_install(names, noconfirm=False):
+    deb_init(noconfirm)
+    cmd = ['apt-get', 'install', '--no-install-recommends']
+    if noconfirm:
+        cmd.append('-y')
+    run(deb_run(cmd + names, as_root=True))
+    run(root([str(LIBEXEC / 'deb-export')] + names))
+
+def deb_exported():
+    if not DEB_EXPORTS.exists():
+        return []
+    return sorted(p.stem for p in DEB_EXPORTS.glob('*.list'))
+
+def where(name, use_deb=True):
+    if arch_has(name):
+        return 'arch'
+    if aur_info([name])[name]:
+        return 'aur'
+    if use_deb and deb_has(name):
+        return 'deb'
+    return None
+
+def install_local_files(files, yes):
+    pkgs = [f for f in files if re.search(r'\.pkg\.tar\.(zst|xz|gz)$', f)]
+    debs = [f for f in files if f.endswith('.deb')]
+    if pkgs:
+        run(root([PACMAN, '-U'] + (['--noconfirm'] if yes else []) + [os.path.abspath(f) for f in pkgs]))
+    if debs:
+        deb_init(yes)
+        stage = DEB_ROOT / 'var/cache/kes-local'
+        run(root(['mkdir', '-p', str(stage)]))
+        inside, names = [], []
+        for f in debs:
+            run(root(['cp', '-f', os.path.abspath(f), str(stage)]))
+            path = f'/var/cache/kes-local/{os.path.basename(f)}'
+            inside.append(path)
+            names.append(out(deb_run(['dpkg-deb', '-f', path, 'Package']))[1].strip())
+        run(deb_run(['apt-get', 'install', '--no-install-recommends'] + (['-y'] if yes else []) + inside, as_root=True))
+        run(root([str(LIBEXEC / 'deb-export')] + [n for n in names if n]))
+
+
+def cmd_install(args):
+    local = [p for p in args.pkgs if os.path.isfile(p) and re.search(r'\.(pkg\.tar\.(zst|xz|gz)|deb)$', p)]
+    if local:
+        install_local_files(local, args.yes)
+        args.pkgs = [p for p in args.pkgs if p not in local]
+        if not args.pkgs:
+            say('done')
+            return
+    force = args.source
+    plan = {'arch': [], 'aur': [], 'deb': []}
+    for name in args.pkgs:
+        if force:
+            ok = {'arch': arch_has, 'aur': lambda n: aur_info([n])[n], 'deb': lambda n: (deb_init(args.yes), deb_has(n))[1]}[force](name)
+            if not ok:
+                die(f'{name}: not found in {force}')
+            plan[force].append(name)
+            continue
+        src = where(name)
+        if not src and not deb_ready():
+            warn(f'{name} not on Arch/AUR; checking Debian needs the Debian layer')
+            deb_init(args.yes)
+            src = 'deb' if deb_has(name) else None
+        if not src:
+            die(f'{name}: not found in arch, aur or deb (try "kes search {name}")')
+        plan[src].append(name)
+
+    for src, names in plan.items():
+        if names:
+            say(f'{TAG[src]} {" ".join(names)}')
+    if not ask('proceed?', noconfirm=args.yes):
+        die('aborted')
+
+    if plan['arch']:
+        cmd = [PACMAN, '-S', '--needed'] + (['--noconfirm'] if args.yes else []) + plan['arch']
+        run(root(cmd))
+    if plan['aur']:
+        if os.geteuid() == 0:
+            die('AUR packages are built as a normal user: run kes without sudo')
+        aur_build(aur_resolve(plan['aur']), args.yes)
+    if plan['deb']:
+        deb_install(plan['deb'], args.yes)
+    say('done')
+
+def cmd_remove(args):
+    arch, deb = [], []
+    for name in args.pkgs:
+        if installed(name):
+            arch.append(name)
+        elif name in deb_exported() or deb_installed(name):
+            deb.append(name)
+        else:
+            die(f'{name} is not installed')
+    if arch:
+        run(root([PACMAN, '-Rns'] + (['--noconfirm'] if args.yes else []) + arch))
+    if deb:
+        say(f'{TAG["deb"]} removing {" ".join(deb)}')
+        run(root([str(LIBEXEC / 'deb-export'), '--remove'] + deb))
+        run(deb_run(['apt-get', 'purge', '-y'] + deb, as_root=True))
+        run(deb_run(['apt-get', 'autoremove', '--purge', '-y'], as_root=True))
+    say('done')
+
+def cmd_update(args):
+    say(f'{TAG["arch"]} system upgrade')
+    run(root([PACMAN, '-Syu'] + (['--noconfirm'] if args.yes else [])))
+
+    foreign = out([PACMAN, '-Qm'])[1].split('\n')
+    local = dict(l.split(' ', 1) for l in foreign if ' ' in l)
+    if local and os.geteuid() != 0:
+        info = aur_info(list(local))
+        stale = []
+        for name, ver in local.items():
+            i = info.get(name)
+            if i and out(['vercmp', i['Version'], ver])[1].strip() == '1':
+                stale.append(name)
+                print(f'  {TAG["aur"]} {name} {c("2", ver)} -> {c("1;32", i["Version"])}')
+        if stale:
+            if ask('upgrade these AUR packages?', noconfirm=args.yes):
+                aur_build(aur_resolve(stale), args.yes)
+        else:
+            say(f'{TAG["aur"]} up to date')
+    elif local:
+        warn('running as root: skipping AUR upgrades')
+
+    if deb_ready():
+        say(f'{TAG["deb"]} upgrade')
+        run(deb_run(['apt-get', 'update'], as_root=True))
+        run(deb_run(['apt-get', 'full-upgrade', '-y'], as_root=True))
+        exported = deb_exported()
+        if exported:
+            run(root([str(LIBEXEC / 'deb-export')] + exported))
+    say('done')
+
+def cmd_search(args):
+    term = ' '.join(args.terms)
+    rows = []
+    if args.source in (None, 'arch'):
+        _, o = out([PACMAN, '-Ss', term])
+        lines = o.split('\n')
+        for i in range(0, len(lines) - 1, 2):
+            m = re.match(r'(\S+)/(\S+) (\S+)', lines[i])
+            if m:
+                rows.append(('arch', m.group(2), m.group(3), lines[i + 1].strip(), '[installed]' in lines[i]))
+    if args.source in (None, 'aur'):
+        res = aur_rpc(f'search/{urllib.parse.quote(term)}', {'by': 'name-desc'})
+        res.sort(key=lambda r: -(r.get('Popularity') or 0))
+        for r in res[:args.limit]:
+            rows.append(('aur', r['Name'], r['Version'], r.get('Description') or '', installed(r['Name'])))
+    if args.source in (None, 'deb'):
+        if deb_ready():
+            _, o = out(deb_run(['apt-cache', 'search', '--names-only', term]))
+            for l in o.strip().split('\n')[:args.limit]:
+                if ' - ' in l:
+                    n, d = l.split(' - ', 1)
+                    rows.append(('deb', n, '', d, n in deb_exported()))
+        elif args.source == 'deb':
+            warn('Debian layer not set up: run "kes debian init"')
+    if not rows:
+        die(f'nothing found for "{term}"')
+    for src, name, ver, desc, inst in rows:
+        mark = c('1;32', ' [installed]') if inst else ''
+        print(f'{TAG[src]} {c("1", name)} {c("2", ver)}{mark}')
+        if desc:
+            print(f'      {desc}')
+
+def cmd_info(args):
+    for name in args.pkgs:
+        src = args.source or where(name)
+        if src == 'arch':
+            run([PACMAN, '-Si', name], check=False)
+        elif src == 'aur':
+            i = aur_info([name])[name]
+            for k in ('Name', 'Version', 'Description', 'URL', 'Depends', 'MakeDepends', 'Maintainer', 'NumVotes', 'Popularity'):
+                v = i.get(k)
+                if v is not None:
+                    print(f'{k:<14}: {"  ".join(v) if isinstance(v, list) else v}')
+            print(f'{"AUR page":<14}: {AUR_URL}/packages/{name}\n')
+        elif src == 'deb':
+            run(deb_run(['apt-cache', 'show', '--no-all-versions', name]), check=False)
+        else:
+            warn(f'{name}: not found')
+
+def cmd_where(args):
+    for name in args.pkgs:
+        found = [s for s, f in (('arch', arch_has), ('aur', lambda n: aur_info([n])[n]), ('deb', deb_has)) if f(name)]
+        pick = found[0] if found else None
+        tags = ' '.join(TAG[s].strip() for s in found) or c('2', 'nowhere')
+        print(f'{c("1", name)}: {tags}' + (f'  -> installs from {TAG[pick].strip()}' if pick else ''))
+        if not deb_ready():
+            print(c('2', '  (Debian layer not set up, Debian not checked)'))
+
+def cmd_list(args):
+    if args.source in (None, 'arch'):
+        for l in out([PACMAN, '-Qen'])[1].strip().split('\n'):
+            if l:
+                print(f'{TAG["arch"]} {l}')
+    if args.source in (None, 'aur'):
+        for l in out([PACMAN, '-Qm'])[1].strip().split('\n'):
+            if l:
+                print(f'{TAG["aur"]} {l}')
+    if args.source in (None, 'deb'):
+        for n in deb_exported():
+            print(f'{TAG["deb"]} {n}')
+
+def cmd_clean(args):
+    run(root([PACMAN, '-Sc'] + (['--noconfirm'] if args.yes else [])), check=False)
+    orphans = out([PACMAN, '-Qdtq'])[1].split()
+    if orphans and ask(f'remove {len(orphans)} orphaned packages?', noconfirm=args.yes):
+        run(root([PACMAN, '-Rns', '--noconfirm'] + orphans))
+    if (CACHE / 'aur').exists() and ask('clear AUR build cache?', noconfirm=args.yes):
+        shutil.rmtree(CACHE / 'aur')
+    if deb_ready():
+        run(deb_run(['apt-get', 'clean'], as_root=True))
+        run(deb_run(['apt-get', 'autoremove', '--purge', '-y'], as_root=True))
+    say('done')
+
+def cmd_owns(args):
+    for f in args.paths:
+        rc, o = out([PACMAN, '-Qo', f])
+        if rc == 0:
+            print(o.strip())
+            continue
+        rel = os.path.abspath(f)
+        if deb_ready() and rel.startswith(str(DEB_ROOT)):
+            rel = rel[len(str(DEB_ROOT)):]
+        if deb_ready():
+            rc, o = out(deb_run(['dpkg-query', '-S', rel]))
+            if rc == 0:
+                print(f'{TAG["deb"]} {o.strip()}')
+                continue
+        warn(f'{f}: not owned by any package')
+
+
+def cmd_files(args):
+    for name in args.pkgs:
+        if installed(name):
+            run([PACMAN, '-Ql', name], check=False)
+        elif deb_installed(name):
+            run(deb_run(['dpkg-query', '-L', name]), check=False)
+        else:
+            warn(f'{name} is not installed')
+
+
+def cmd_firmware(args):
+    if not shutil.which('fwupdmgr'):
+        die('fwupd is not installed: kes install fwupd')
+    run(['fwupdmgr', 'refresh', '--force'], check=False)
+    rc = run(['fwupdmgr', 'get-updates'], check=False).returncode
+    if rc == 0 and ask('install firmware updates?', noconfirm=args.yes):
+        run(['fwupdmgr', 'update'] + (['-y'] if args.yes else []), check=False)
+
+
+def cmd_debian(args):
+    if args.action == 'init':
+        if deb_ready():
+            say('Debian layer already set up')
+        else:
+            run(root([str(LIBEXEC / 'deb-init')]))
+    elif args.action == 'shell':
+        if not deb_ready():
+            die('Debian layer not set up: run "kes debian init"')
+        os.execvp(deb_run(['bash'], as_root=args.root)[0], deb_run(['bash'], as_root=args.root))
+    elif args.action == 'status':
+        if not deb_ready():
+            print('Debian layer: not set up')
+            return
+        rel = (DEB_ROOT / 'etc/debian_version').read_text().strip()
+        size = out(root(['du', '-sh', str(DEB_ROOT)]))[1].split('\t')[0]
+        print(f'Debian layer: {DEB_ROOT}  (Debian {rel}, {size})')
+        print(f'Exported packages: {" ".join(deb_exported()) or "none"}')
+    elif args.action == 'reset':
+        if ask(f'delete the Debian layer and every Debian package in it?', default=False):
+            for n in deb_exported():
+                run(root([str(LIBEXEC / 'deb-export'), '--remove', n]), check=False)
+            run(root(['rm', '-rf', '--one-file-system', str(DEB_ROOT)]))
+            say('Debian layer removed')
+
+HELP = f"""{c('38;5;166', 'kes')} {VERSION} - Kestrel package manager
+
+  kes install <pkg>...       install (arch repo > aur > debian)
+  kes remove <pkg>...        remove, wherever it came from
+  kes update                 upgrade everything: arch, aur and debian
+  kes search <term>          search all sources
+  kes info <pkg>             show package details
+  kes where <pkg>            show which sources have a package
+  kes list                   list explicitly installed packages
+  kes owns <file>            which package a file belongs to
+  kes files <pkg>            files a package installed
+  kes clean                  clear caches and orphans
+  kes firmware               check for device firmware updates (fwupd)
+  kes debian init|shell|status|reset
+
+  --arch / --aur / --deb     force a source        -y, --yes   don't ask
+
+  kes install ./foo.pkg.tar.zst or ./foo.deb installs a local file
+  short forms: i, rm, up, s
+"""
+
+def main():
+    import argparse
+    if len(sys.argv) < 2 or sys.argv[1] in ('-h', '--help', 'help'):
+        print(HELP)
+        return
+    if sys.argv[1] in ('-V', '--version'):
+        print(f'kes {VERSION}')
+        return
+    if sys.argv[1] == 'pacman':
+        os.execv(PACMAN, [PACMAN] + sys.argv[2:])
+    alias = {'i': 'install', 'add': 'install', 'rm': 'remove', 'uninstall': 'remove', 'up': 'update',
+             'upgrade': 'update', 'u': 'update', 's': 'search', 'ls': 'list', 'deb': 'debian'}
+    sys.argv[1] = alias.get(sys.argv[1], sys.argv[1])
+
+    p = argparse.ArgumentParser(prog='kes', add_help=False)
+    sub = p.add_subparsers(dest='cmd')
+
+    def mk(name, fn, pkgs=None, source=True):
+        sp = sub.add_parser(name)
+        sp.set_defaults(fn=fn, source=None)
+        sp.add_argument('-y', '--yes', action='store_true')
+        if source:
+            g = sp.add_mutually_exclusive_group()
+            for s in ('arch', 'aur', 'deb'):
+                g.add_argument(f'--{s}', dest='source', action='store_const', const=s)
+        if pkgs:
+            sp.add_argument(pkgs, nargs='+')
+        return sp
+
+    mk('install', cmd_install, 'pkgs')
+    mk('remove', cmd_remove, 'pkgs', source=False)
+    mk('update', cmd_update, source=False)
+    mk('search', cmd_search, 'terms').add_argument('--limit', type=int, default=25)
+    mk('info', cmd_info, 'pkgs')
+    mk('where', cmd_where, 'pkgs', source=False)
+    mk('list', cmd_list)
+    mk('clean', cmd_clean, source=False)
+    mk('owns', cmd_owns, 'paths', source=False)
+    mk('files', cmd_files, 'pkgs', source=False)
+    mk('firmware', cmd_firmware, source=False)
+    d = mk('debian', cmd_debian, source=False)
+    d.add_argument('action', choices=['init', 'shell', 'status', 'reset'])
+    d.add_argument('--root', action='store_true')
+
+    try:
+        args = p.parse_args()
+    except SystemExit:
+        print(HELP)
+        raise
+    if not getattr(args, 'fn', None):
+        print(HELP)
+        sys.exit(1)
+    try:
+        args.fn(args)
+    except KeyboardInterrupt:
+        print()
+        die('interrupted', 130)
+
+if __name__ == '__main__':
+    main()

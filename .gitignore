@@ -1,0 +1,9 @@
+work/
+out/
+vm/
+art/
+pkg/kestrel-base/src/
+pkg/kestrel-base/pkg/
+*.pkg.tar.zst
+*.iso
+__pycache__/

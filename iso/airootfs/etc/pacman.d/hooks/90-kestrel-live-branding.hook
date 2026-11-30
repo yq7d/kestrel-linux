@@ -1,0 +1,11 @@
+# remove from airootfs!
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = filesystem
+
+[Action]
+Description = Branding the live system as Kestrel Linux...
+When = PostTransaction
+Exec = /bin/sh -c 'printf "NAME=\"Kestrel Linux\"\nPRETTY_NAME=\"Kestrel Linux (live)\"\nID=kestrel\nID_LIKE=arch\nBUILD_ID=rolling\nANSI_COLOR=\"38;2;200;100;42\"\nLOGO=kestrel\n" > /usr/lib/os-release; ln -sf ../usr/lib/os-release /etc/os-release; printf "Kestrel Linux live \\\\r (\\\\l)\n\n" > /etc/issue'

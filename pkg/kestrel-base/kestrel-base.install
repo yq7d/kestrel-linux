@@ -1,0 +1,15 @@
+add_repo() {
+  grep -q '^\[kestrel\]' /etc/pacman.conf && return
+  sed -i '0,/^\[core\]/s//[kestrel]\nSigLevel = Optional TrustAll\nServer = https:\/\/github.com\/yq7d\/kestrel-linux\/releases\/download\/repo\n\n[core]/' /etc/pacman.conf
+}
+
+post_install() {
+  add_repo
+  /usr/lib/kestrel/apply-branding
+  plymouth-set-default-theme kestrel >/dev/null 2>&1 || true
+}
+
+post_upgrade() {
+  add_repo
+  /usr/lib/kestrel/apply-branding
+}

@@ -1,0 +1,70 @@
+#!/bin/bash
+set -euo pipefail
+[[ $EUID -eq 0 ]] || exec sudo "$0" "$@"
+QUIET="quiet splash loglevel=3 rd.udev.log_level=3 systemd.show_status=auto vt.global_cursor_default=0"
+
+conf=/etc/mkinitcpio.conf
+if ! grep -qE '^HOOKS=.*\bplymouth\b' "$conf"; then
+  if grep -qE '^HOOKS=\(.*\bsystemd\b' "$conf"; then
+    sed -i -E 's/^(HOOKS=\(.*\bsystemd\b)/\1 plymouth/' "$conf"
+  elif grep -qE '^HOOKS=\(.*\budev\b' "$conf"; then
+    sed -i -E 's/^(HOOKS=\(.*\budev\b)/\1 plymouth/' "$conf"
+  else
+    sed -i -E 's/^(HOOKS=\(base)/\1 plymouth/' "$conf"
+  fi
+  echo ":: added plymouth hook to $conf"
+fi
+plymouth-set-default-theme kestrel
+mkdir -p /etc/plymouth
+grep -q '^\[Daemon\]' /etc/plymouth/plymouthd.conf 2>/dev/null || printf '[Daemon]\nTheme=kestrel\nShowDelay=0\n' > /etc/plymouth/plymouthd.conf
+
+add_params() {
+  local o="$1" p
+  for p in $QUIET; do [[ " $o " == *" ${p%%=*}"[=\ ]* ]] || o="$o $p"; done
+  echo "${o# }"
+}
+done_any=0
+if [[ -d /boot/loader/entries ]] || [[ -d /efi/loader/entries ]]; then
+  for f in /boot/loader/entries/*.conf /efi/loader/entries/*.conf; do
+    [[ -f $f ]] || continue
+    [[ $f == *fallback* ]] && continue
+    cur=$(sed -n 's/^options[[:space:]]\+//p' "$f")
+    new=$(add_params "$cur")
+    sed -i "s|^options[[:space:]].*|options $new|" "$f"
+    echo ":: updated $f"; done_any=1
+  done
+fi
+for f in /boot/limine.conf /boot/limine/limine.conf /boot/EFI/limine/limine.conf /boot/EFI/BOOT/limine.conf \
+         /efi/limine.conf /efi/limine/limine.conf /efi/EFI/limine/limine.conf /efi/EFI/BOOT/limine.conf; do
+  [[ -f $f ]] || continue
+  cp -n "$f" "$f.pre-kestrel"
+  tmp=$(mktemp)
+  while IFS= read -r line; do
+    if [[ $line =~ ^([[:space:]]*)([Kk][Ee][Rr][Nn][Ee][Ll]_)?([Cc][Mm][Dd][Ll][Ii][Nn][Ee])([:=])[[:space:]]*(.*)$ ]]; then
+      ind=${BASH_REMATCH[1]}; key=${BASH_REMATCH[2]}${BASH_REMATCH[3]}; sep=${BASH_REMATCH[4]}
+      [[ $sep == ":" ]] && sep=": "
+      line="$ind$key$sep$(add_params "${BASH_REMATCH[5]}")"
+    fi
+    printf '%s\n' "$line"
+  done < "$f" > "$tmp"
+  cat "$tmp" > "$f"; rm -f "$tmp"
+  echo ":: updated $f (backup: $f.pre-kestrel)"; done_any=1
+done
+if [[ -f /etc/default/limine ]]; then  # limine-mkinitcpio-hook / limine-entry-tool regenerate from here
+  cur=$(sed -n 's/^KERNEL_CMDLINE\[default\]+\?="\(.*\)"/\1/p' /etc/default/limine | head -1)
+  if [[ -n $cur ]]; then
+    sed -i "0,/^KERNEL_CMDLINE\[default\]/s|^\(KERNEL_CMDLINE\[default\]+\?=\)\".*\"|\1\"$(add_params "$cur")\"|" /etc/default/limine
+    echo ":: updated /etc/default/limine"
+  fi
+fi
+if [[ -f /etc/default/grub ]] && command -v grub-mkconfig >/dev/null; then
+  cur=$(sed -n 's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/\1/p' /etc/default/grub)
+  new=$(add_params "$cur")
+  sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"$new\"|" /etc/default/grub
+  grub-mkconfig -o /boot/grub/grub.cfg
+  done_any=1
+fi
+[[ $done_any == 1 ]] || echo "!! unknown bootloader: add these kernel parameters yourself: $QUIET"
+
+mkinitcpio -P
+echo ":: boot splash enabled"

@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = filesystem
+Target = kestrel-base
+
+[Action]
+Description = Applying Kestrel branding...
+When = PostTransaction
+Exec = /usr/lib/kestrel/apply-branding

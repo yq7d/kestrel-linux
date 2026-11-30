@@ -1,0 +1,628 @@
+#!/bin/bash
+set -uo pipefail
+
+R=$'\e[0m'; B=$'\e[1m'; DIM=$'\e[2m'; RUST=$'\e[38;5;166m'; RED=$'\e[1;31m'; GRN=$'\e[1;32m'; YEL=$'\e[1;33m'
+LOG=/tmp/kestrel-install.log
+KREPO_CONF=/etc/kestrel/pacman.conf
+MNT=/mnt
+MIN_ROOT_GIB=16
+ESP_GUID=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+GPT_LINUX=0FC63DAF-8483-4772-8E79-3D69D8477DE4
+GPT_ESP=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+GPT_BIOS=21686148-6449-6E6F-744E-656564454649
+
+say()  { echo -e "${RUST}::${R} ${B}$*${R}"; }
+info() { echo -e "   ${DIM}$*${R}"; }
+warn() { echo -e "   ${YEL}!${R} $*"; }
+die()  { echo -e "\n${RED}!! $*${R}" >&2; echo "   full log: $LOG" >&2; exit 1; }
+step() { echo; echo -e "${RUST}━━ ${B}$*${R}"; }
+run()  { echo "+ $*" >> "$LOG"; "$@" >> "$LOG" 2>&1 || die "failed: $*"; }
+
+ask() {
+  local __v=$1 __p=$2 __d=${3:-} __a
+  read -rp "$(echo -e "   ${B}$__p${R}${__d:+ ${DIM}[$__d]${R}}: ")" __a
+  printf -v "$__v" '%s' "${__a:-$__d}"
+}
+yesno() {
+  local a d=${2:-y}
+  read -rp "$(echo -e "   ${B}$1${R} ${DIM}[$( [[ $d == y ]] && echo Y/n || echo y/N )]${R}: ")" a
+  a=${a:-$d}; [[ ${a,,} == y* ]]
+}
+ask_pass() {
+  local __v=$1 p1 p2
+  while true; do
+    read -rsp "$(echo -e "   ${B}$2${R}: ")" p1; echo
+    read -rsp "$(echo -e "   ${B}repeat${R}: ")" p2; echo
+    [[ -z $p1 ]] && { info "empty, try again"; continue; }
+    [[ $p1 == "$p2" ]] && break
+    info "passwords don't match, try again"
+  done
+  printf -v "$__v" '%s' "$p1"
+}
+choose() {
+  local __v=$1 __p=$2; shift 2
+  local __n=1 __o __a
+  for __o in "$@"; do echo -e "     ${RUST}$__n)${R} $__o"; __n=$((__n+1)); done
+  while true; do
+    read -rp "$(echo -e "   ${B}$__p${R} ${DIM}[1]${R}: ")" __a; __a=${__a:-1}
+    [[ $__a =~ ^[0-9]+$ ]] && (( __a >= 1 && __a <= $# )) && break
+  done
+  printf -v "$__v" '%s' "$__a"
+}
+
+gib()   { awk -v b="$1" 'BEGIN{printf "%.1f GiB", b/1073741824}'; }
+bytes() { lsblk -bdno SIZE "$1"; }
+partnum() { cat "/sys/class/block/$(basename "$1")/partition"; }
+parent()  { echo "/dev/$(lsblk -no PKNAME "$1" | head -1)"; }
+pttype()  { lsblk -dno PTTYPE "$1"; }
+parts_of() { lsblk -lnpo NAME,TYPE "$1" | awk '$2=="part"{print $1}'; }
+settle() { partprobe "$1" >> "$LOG" 2>&1 || partx -u "$1" >> "$LOG" 2>&1 || true; udevadm settle; sleep 1; }
+
+describe_part() {
+  local p=$1 size fs label os=""
+  size=$(gib "$(bytes "$p")")
+  fs=$(lsblk -dno FSTYPE "$p"); label=$(lsblk -dno LABEL,PARTLABEL "$p" | xargs)
+  [[ $(lsblk -dno PARTTYPE "$p") == "$ESP_GUID" ]] && os="EFI system partition"
+  [[ $fs == ntfs ]] && os="${os:-Windows / NTFS data}"
+  printf '%-16s %10s  %-6s %s' "$p" "$size" "${fs:--}" "${os:-$label}"
+}
+
+banner() {
+  clear
+  local logo=/usr/share/kestrel/logo-small.txt
+  [[ $TERM == linux ]] && logo=/usr/share/kestrel/logo-console.txt
+  echo -en "$RUST"; cat "$logo" 2>/dev/null; echo -en "$R"
+  echo -e "\n   ${B}Kestrel Linux installer${R}\n"
+}
+
+free_regions() {
+  sfdisk -F -q "$1" 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {
+    s=$1; n=$3; a=int((s+2047)/2048)*2048; n-=a-s; n=int(n/2048)*2048
+    if (n*512 >= 1073741824) print a, n }'
+}
+
+new_part() {
+  local disk=$1 start=$2 size=$3 gtype=$4 mtype=$5 before after type p
+  before=$(parts_of "$disk")
+  [[ $(pttype "$disk") == dos ]] && type=$mtype || type=$gtype
+  echo "start=$start, size=$size, type=$type" | sfdisk --append --no-reread --force "$disk" >> "$LOG" 2>&1 \
+    || die "could not create a partition on $disk (an MBR disk may already have 4 primary partitions)"
+  settle "$disk"
+  after=$(parts_of "$disk")
+  p=$(comm -13 <(sort <<< "$before") <(sort <<< "$after") | head -1)
+  [[ -b $p ]] || die "new partition on $disk not found"
+  echo "$p"
+}
+
+shrink_min_bytes() {
+  local p=$1 fs m
+  fs=$(lsblk -dno FSTYPE "$p")
+  case $fs in
+    ntfs)
+      m=$(ntfsresize --info --force --no-progress-bar "$p" 2>/dev/null | sed -n 's/.*You might resize at \([0-9]*\) bytes.*/\1/p')
+      [[ -n $m ]] || return 1 ;;
+    ext4)
+      e2fsck -fy "$p" >> "$LOG" 2>&1
+      local blocks bs
+      blocks=$(resize2fs -P "$p" 2>/dev/null | awk -F': ' '/minimum/{print $2}')
+      bs=$(dumpe2fs -h "$p" 2>/dev/null | awk -F': *' '/^Block size/{print $2}')
+      [[ -n $blocks && -n $bs ]] || return 1
+      m=$((blocks * bs)) ;;
+    btrfs)
+      mkdir -p /tmp/kshrink
+      mount -o ro "$p" /tmp/kshrink 2>> "$LOG" || return 1
+      m=$(btrfs filesystem usage -b /tmp/kshrink 2>/dev/null | awk '/Device allocated:/{print $3; exit}')
+      umount /tmp/kshrink
+      [[ -n $m ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  echo $(( m + 2 * 1073741824 ))
+}
+
+do_shrink() {
+  local p=$1 new=$2 fs disk num ss fsbytes sectors
+  fs=$(lsblk -dno FSTYPE "$p"); disk=$(parent "$p"); num=$(partnum "$p")
+  ss=$(blockdev --getss "$disk")
+  fsbytes=$(( new - 64 * 1048576 ))
+  say "shrinking $p to $(gib "$new")"
+  case $fs in
+    ntfs)
+      run ntfsresize --no-action --force --size "$fsbytes" "$p"
+      echo y | ntfsresize --force --no-progress-bar --size "$fsbytes" "$p" >> "$LOG" 2>&1 || die "ntfsresize failed (is Windows fully shut down? disable Fast Startup and BitLocker)" ;;
+    ext4)
+      run e2fsck -fy "$p"
+      run resize2fs "$p" "$((fsbytes / 1024))K" ;;
+    btrfs)
+      mkdir -p /tmp/kshrink
+      run mount "$p" /tmp/kshrink
+      run btrfs filesystem resize "$fsbytes" /tmp/kshrink
+      run umount /tmp/kshrink ;;
+  esac
+  sectors=$(( (new + ss - 1) / ss ))
+  echo ", $sectors" | sfdisk -N "$num" --no-reread --force "$disk" >> "$LOG" 2>&1 || die "could not resize partition $p"
+  settle "$disk"
+  case $fs in
+    ntfs)  run ntfsresize --info --force --no-progress-bar "$p" ;;
+    ext4)  run e2fsck -fy "$p" ;;
+    btrfs) run btrfs check --readonly "$p" ;;
+  esac
+  info "shrunk $p, filesystem checked OK"
+}
+
+find_esps() {
+  lsblk -lnpo NAME,PARTTYPE | awk -v g="$ESP_GUID" 'tolower($2)==g{print $1}'
+  lsblk -lnpo NAME,PARTTYPE | awk 'tolower($2)=="0xef"{print $1}'
+}
+
+pick_free_region() {
+  local disk=$1 need=$2 regions=() opts=() r s n pick
+  mapfile -t regions < <(free_regions "$disk")
+  for r in "${regions[@]}"; do
+    read -r s n <<< "$r"
+    (( n * 512 >= need )) && opts+=("$s $n")
+  done
+  (( ${#opts[@]} )) || return 1
+  if (( ${#opts[@]} == 1 )); then REGION=${opts[0]}; return 0; fi
+  local labels=()
+  for r in "${opts[@]}"; do read -r s n <<< "$r"; labels+=("free space: $(gib $((n * 512))) at $(gib $((s * 512)))"); done
+  choose pick "which free space?" "${labels[@]}"
+  REGION=${opts[$((pick-1))]}
+}
+
+[[ $EUID -eq 0 ]] || die "run as root"
+: > "$LOG"
+banner
+
+step "Network"
+if ! curl -sfI --max-time 8 https://archlinux.org >/dev/null; then
+  info "no internet connection"
+  wl=$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}')
+  if [[ -n $wl ]] && yesno "connect to Wi-Fi with $wl?" y; then
+    iwctl station "$wl" scan; sleep 3
+    iwctl station "$wl" get-networks
+    ask SSID "network name (SSID)"
+    read -rsp "$(echo -e "   ${B}passphrase${R}: ")" WPASS; echo
+    iwctl --passphrase "$WPASS" station "$wl" connect "$SSID" || true
+    for _ in {1..15}; do curl -sfI --max-time 4 https://archlinux.org >/dev/null && break; sleep 2; done
+  fi
+  curl -sfI --max-time 8 https://archlinux.org >/dev/null || die "still offline. Plug in ethernet or use 'iwctl', then run kestrel-install again"
+fi
+info "online"
+timedatectl set-ntp true >/dev/null 2>&1 || true
+if [[ -d /sys/firmware/efi/efivars ]]; then FW=uefi; else FW=bios; fi
+info "firmware: $FW"
+
+step "Where should Kestrel go?"
+live_disk=$(lsblk -no PKNAME "$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null)" 2>/dev/null || true)
+mapfile -t DISKS < <(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}' | grep -v -E '^/dev/(loop|sr|zram)' | grep -vx "/dev/${live_disk:-NONE}")
+(( ${#DISKS[@]} )) || die "no disks found"
+echo
+for d in "${DISKS[@]}"; do
+  echo -e "   ${B}$d${R}  $(gib "$(bytes "$d")")  $(lsblk -dno MODEL "$d" | xargs)  ${DIM}($(pttype "$d" || echo empty))${R}"
+  while read -r p; do [[ -n $p ]] && echo -e "     ${DIM}$(describe_part "$p")${R}"; done < <(parts_of "$d")
+  free=$(free_regions "$d" | awk '{t+=$2} END{print t*512+0}')
+  (( free > 0 )) && echo -e "     ${GRN}unallocated: $(gib "$free")${R}"
+done
+echo
+choose MODE "install type" \
+  "Erase a whole disk and use it for Kestrel" \
+  "Install alongside other systems, in unallocated space" \
+  "Shrink a partition to make room, then install alongside" \
+  "Replace an existing partition (it gets formatted)" \
+  "Manual: partition it myself, then pick the partitions"
+
+pick_disk() {
+  local labels=() d pick
+  for d in "${DISKS[@]}"; do labels+=("$d  $(gib "$(bytes "$d")")  $(lsblk -dno MODEL "$d" | xargs)"); done
+  choose pick "$1" "${labels[@]}"
+  DISK=${DISKS[$((pick-1))]}
+}
+
+ACTIONS=()
+ROOTP=""; BOOTP=""; ESPP=""; CREATE_ESP=n; CREATE_BOOT=n; CREATE_BIOSBOOT=n
+ENCRYPT=n
+if yesno "encrypt Kestrel's partition (LUKS2, password at every boot)?" n; then
+  ENCRYPT=y; ask_pass LUKS_PASS "disk encryption password"
+fi
+
+case $MODE in
+1)
+  pick_disk "disk to ERASE"
+  BOOTLOADER=$([[ $FW == uefi ]] && echo systemd-boot || echo grub)
+  ACTIONS+=("${RED}ERASE everything on $DISK${R} ($(gib "$(bytes "$DISK")"))")
+  ;;
+2|3)
+  BOOTLOADER=grub
+  if [[ $MODE == 3 ]]; then
+    mapfile -t CAND < <(lsblk -lnpo NAME,TYPE,FSTYPE | awk '$2=="part" && ($3=="ntfs"||$3=="ext4"||$3=="btrfs"){print $1}' | while read -r p; do d=$(parent "$p"); [[ $d == "/dev/${live_disk:-NONE}" ]] || echo "$p"; done)
+    (( ${#CAND[@]} )) || die "no partitions that can be shrunk (supported: NTFS, ext4, btrfs)"
+    labels=(); for p in "${CAND[@]}"; do labels+=("$(describe_part "$p")"); done
+    choose i "partition to shrink" "${labels[@]}"
+    SHRINKP=${CAND[$((i-1))]}
+    findmnt -rno TARGET "$SHRINKP" >/dev/null && die "$SHRINKP is mounted, unmount it first"
+    info "measuring how small $SHRINKP can get..."
+    MINB=$(shrink_min_bytes "$SHRINKP") || die "could not read $SHRINKP (if it's Windows: boot Windows, turn off Fast Startup and BitLocker, shut down fully, try again)"
+    CUR=$(bytes "$SHRINKP")
+    MAXGIVE=$(( (CUR - MINB) / 1073741824 ))
+    (( MAXGIVE >= MIN_ROOT_GIB )) || die "$SHRINKP only has $MAXGIVE GiB to spare, Kestrel needs at least $MIN_ROOT_GIB GiB"
+    warn "back up anything important on $SHRINKP first. Shrinking is safe when nothing goes wrong, but power loss mid-resize can corrupt it."
+    [[ $(lsblk -dno FSTYPE "$SHRINKP") == ntfs ]] && warn "Windows: Fast Startup and BitLocker must be off, and Windows fully shut down"
+    def=$(( MAXGIVE > 40 ? 40 : MAXGIVE ))
+    while true; do
+      ask GIVE "GiB to take from $SHRINKP for Kestrel ($MIN_ROOT_GIB-$MAXGIVE)" "$def"
+      [[ $GIVE =~ ^[0-9]+$ ]] && (( GIVE >= MIN_ROOT_GIB && GIVE <= MAXGIVE )) && break
+    done
+    NEWSIZE=$(( CUR - GIVE * 1073741824 ))
+    DISK=$(parent "$SHRINKP")
+    ACTIONS+=("${YEL}shrink $SHRINKP${R} from $(gib "$CUR") to $(gib "$NEWSIZE") (data kept)")
+  else
+    choices=(); for d in "${DISKS[@]}"; do
+      f=$(free_regions "$d" | awk '{if($2>m)m=$2} END{print m*512+0}')
+      (( f >= MIN_ROOT_GIB * 1073741824 )) && choices+=("$d")
+    done
+    (( ${#choices[@]} )) || die "no disk has $MIN_ROOT_GIB GiB of unallocated space. Use 'Shrink a partition' instead"
+    DISKS_BAK=("${DISKS[@]}"); DISKS=("${choices[@]}")
+    pick_disk "disk with the free space"
+    DISKS=("${DISKS_BAK[@]}")
+  fi
+  ;;
+4)
+  BOOTLOADER=grub
+  mapfile -t CAND < <(for d in "${DISKS[@]}"; do parts_of "$d"; done | while read -r p; do
+    [[ $(lsblk -dno PARTTYPE "$p") == "$ESP_GUID" ]] && continue
+    (( $(bytes "$p") >= MIN_ROOT_GIB * 1073741824 )) && echo "$p"; done)
+  (( ${#CAND[@]} )) || die "no partition of at least $MIN_ROOT_GIB GiB found"
+  labels=(); for p in "${CAND[@]}"; do labels+=("$(describe_part "$p")"); done
+  choose i "partition to REPLACE (everything on it is erased)" "${labels[@]}"
+  ROOTP=${CAND[$((i-1))]}
+  DISK=$(parent "$ROOTP")
+  findmnt -rno TARGET "$ROOTP" >/dev/null && die "$ROOTP is mounted"
+  [[ $ENCRYPT == y ]] && { warn "encryption needs a separate /boot partition; use Manual mode for that"; ENCRYPT=n; }
+  ACTIONS+=("${RED}FORMAT $ROOTP${R} ($(describe_part "$ROOTP" | awk '{$1="";print}' | xargs))")
+  ;;
+5)
+  BOOTLOADER=grub
+  pick_disk "disk to partition"
+  info "opening cfdisk. Make a Linux partition for Kestrel (${MIN_ROOT_GIB}+ GiB)$( [[ $FW == uefi ]] && echo ", and an EFI partition if the disk has none")$( [[ $ENCRYPT == y ]] && echo ", and a 1 GiB /boot partition")."
+  info "choose 'Write' then 'Quit' when done."
+  read -rp "   press enter to open cfdisk "
+  cfdisk "$DISK"
+  settle "$DISK"
+  mapfile -t ALLP < <(for d in "${DISKS[@]}"; do parts_of "$d"; done)
+  labels=(); for p in "${ALLP[@]}"; do labels+=("$(describe_part "$p")"); done
+  choose i "partition for Kestrel's root (will be FORMATTED)" "${labels[@]}"
+  ROOTP=${ALLP[$((i-1))]}
+  ACTIONS+=("${RED}FORMAT $ROOTP${R} as Kestrel's root")
+  if [[ $ENCRYPT == y ]]; then
+    choose i "partition for /boot (1 GiB, will be FORMATTED)" "${labels[@]}"
+    BOOTP=${ALLP[$((i-1))]}
+    [[ $BOOTP == "$ROOTP" ]] && die "/boot must be a different partition"
+    ACTIONS+=("${RED}FORMAT $BOOTP${R} as /boot")
+  fi
+  ;;
+esac
+
+if [[ $MODE != 1 ]]; then
+  if [[ $FW == uefi ]]; then
+    mapfile -t ESPS < <(find_esps | sort -u)
+    if (( ${#ESPS[@]} == 0 )); then
+      CREATE_ESP=y
+      [[ $MODE == 4 || $MODE == 5 ]] && die "no EFI system partition found. Create one (300 MiB+, type 'EFI System') in Manual mode"
+      ACTIONS+=("create a 512 MiB EFI partition on $DISK")
+    else
+      ESPP=${ESPS[0]}
+      for e in "${ESPS[@]}"; do [[ $(parent "$e") == "$DISK" ]] && { ESPP=$e; break; }; done
+      if (( ${#ESPS[@]} > 1 )); then
+        labels=(); for e in "${ESPS[@]}"; do labels+=("$(describe_part "$e")"); done
+        choose i "EFI partition to share with your other systems" "${labels[@]}"
+        ESPP=${ESPS[$((i-1))]}
+      fi
+      ACTIONS+=("add the Kestrel boot menu to $ESPP (other systems' files are left alone)")
+    fi
+  elif [[ $(pttype "$DISK") == gpt ]] && ! lsblk -lnpo PARTTYPE "$DISK" | grep -qi "${GPT_BIOS}"; then
+    CREATE_BIOSBOOT=y
+    [[ $MODE == 4 || $MODE == 5 ]] && die "this GPT disk has no BIOS boot partition; create a 1 MiB one (type 'BIOS boot') in Manual mode"
+    ACTIONS+=("create a 1 MiB BIOS boot partition on $DISK")
+  fi
+  if [[ $ENCRYPT == y && $MODE != 5 ]]; then CREATE_BOOT=y; ACTIONS+=("create a 1 GiB /boot partition on $DISK"); fi
+  if [[ $MODE == 2 || $MODE == 3 ]]; then
+    ACTIONS+=("create Kestrel's partition in the free space on $DISK")
+  fi
+  ACTIONS+=("boot menu (GRUB) lists Kestrel and every other system it finds")
+fi
+
+step "Filesystem"
+choose i "filesystem for Kestrel" "ext4 (simple, reliable)" "btrfs (compression, snapshots)"
+FS=$([[ $i == 1 ]] && echo ext4 || echo btrfs)
+
+step "System"
+ask HOSTNAME "computer name" "kestrel"
+[[ $HOSTNAME =~ ^[a-zA-Z0-9-]{1,63}$ ]] || die "invalid hostname"
+info "list zones with: ls /usr/share/zoneinfo/<Region>"
+while true; do
+  ask TZ "timezone (e.g. America/Denver)" "UTC"
+  [[ -f /usr/share/zoneinfo/$TZ ]] && break; info "unknown timezone"
+done
+ask LOCALE "locale" "en_US.UTF-8"
+grep -q "^#\?${LOCALE} " /etc/locale.gen || die "unknown locale $LOCALE"
+ask KEYMAP "keyboard layout" "us"
+
+step "User"
+while true; do
+  ask USERNAME "username"
+  [[ $USERNAME =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && break; info "lowercase letters, digits, - and _ only"
+done
+ask_pass USER_PASS "password for $USERNAME"
+if yesno "use the same password for root?" n; then ROOT_PASS=$USER_PASS; ROOT_LOCK=n
+else ROOT_LOCK=y; info "root login will be locked (use sudo)"; fi
+
+step "Extras"
+GPU_PKGS=(); NVIDIA=n
+gpus=$(lspci -mm 2>/dev/null | grep -E '"(VGA|3D|Display)' || true)
+grep -qi intel <<< "$gpus" && GPU_PKGS+=(mesa vulkan-intel intel-media-driver)
+grep -qiE 'amd|ati' <<< "$gpus" && GPU_PKGS+=(mesa vulkan-radeon libva-mesa-driver)
+if grep -qi nvidia <<< "$gpus"; then
+  info "NVIDIA GPU: $(grep -i nvidia <<< "$gpus" | cut -d'"' -f6 | head -1)"
+  choose i "NVIDIA driver" "nouveau (open source, works on every card)" "nvidia-open-dkms (GTX 16xx / RTX 20xx and newer)"
+  if [[ $i == 2 ]]; then GPU_PKGS+=(nvidia-open-dkms nvidia-utils nvidia-settings); NVIDIA=y
+  else GPU_PKGS+=(mesa xf86-video-nouveau vulkan-nouveau); fi
+  info "older cards (Kepler/Maxwell/Pascal) can get legacy drivers later: kes install nvidia-470xx-dkms"
+fi
+(( ${#GPU_PKGS[@]} )) || GPU_PKGS=(mesa)
+UCODE=()
+grep -q GenuineIntel /proc/cpuinfo && UCODE=(intel-ucode)
+grep -q AuthenticAMD /proc/cpuinfo && UCODE=(amd-ucode)
+EXTRA=()
+yesno "install Firefox?" y && EXTRA+=(firefox)
+DEBIAN_LAYER=n
+yesno "set up the Debian package layer on first boot (~120 MB)?" y && DEBIAN_LAYER=y
+AUTOLOGIN=n
+yesno "log in automatically (skip the login screen)?" n && AUTOLOGIN=y
+
+step "Summary"
+echo -e "   ${B}disk changes${R}"
+for a in "${ACTIONS[@]}"; do echo -e "     - $a"; done
+[[ $ENCRYPT == y ]] && echo -e "     - encrypt Kestrel's partition (LUKS2)"
+cat <<EOF
+
+   firmware    $FW, boot menu: $BOOTLOADER
+   filesystem  $FS
+   hostname    $HOSTNAME     user $USERNAME (sudo)
+   timezone    $TZ    locale $LOCALE    keymap $KEYMAP
+   drivers     ${GPU_PKGS[*]} ${UCODE[*]}
+   extras      ${EXTRA[*]:-none}   debian-layer=$DEBIAN_LAYER   autologin=$AUTOLOGIN
+EOF
+echo
+ask CONFIRM "type ${B}yes${R} to start (nothing has been changed yet)" ""
+[[ $CONFIRM == yes ]] || die "cancelled, nothing was changed"
+
+step "Preparing disks"
+swapoff -a >/dev/null 2>&1 || true
+umount -R "$MNT" >/dev/null 2>&1 || true
+cryptsetup close cryptroot >/dev/null 2>&1 || true
+
+if [[ $MODE == 1 ]]; then
+  run wipefs -af "$DISK"
+  run sgdisk --zap-all "$DISK"
+  if [[ $FW == uefi ]]; then
+    run sgdisk -n1:0:+1G -t1:ef00 -c1:EFI -n2:0:0 -t2:8300 -c2:kestrel "$DISK"
+    settle "$DISK"; mapfile -t P < <(parts_of "$DISK"); BOOTP=${P[0]}; ROOTP=${P[1]}
+  else
+    run sgdisk -n1:0:+1M -t1:ef02 -c1:biosboot -n2:0:+1G -t2:8300 -c2:boot -n3:0:0 -t3:8300 -c3:kestrel "$DISK"
+    settle "$DISK"; mapfile -t P < <(parts_of "$DISK"); BOOTP=${P[1]}; ROOTP=${P[2]}
+  fi
+  NEW_BOOT_FS=$([[ $FW == uefi ]] && echo vfat || echo ext4)
+else
+  [[ $MODE == 3 ]] && do_shrink "$SHRINKP" "$NEWSIZE"
+  if [[ $MODE == 2 || $MODE == 3 ]]; then
+    need=$(( MIN_ROOT_GIB * 1073741824 ))
+    [[ $CREATE_ESP == y ]] && need=$(( need + 536870912 ))
+    [[ $CREATE_BOOT == y ]] && need=$(( need + 1073741824 ))
+    pick_free_region "$DISK" "$need" || die "not enough contiguous free space on $DISK"
+    read -r RS RN <<< "$REGION"
+    if [[ $CREATE_BIOSBOOT == y ]]; then
+      new_part "$DISK" "$RS" 2048 "$GPT_BIOS" 83 >/dev/null; RS=$((RS + 2048)); RN=$((RN - 2048))
+    fi
+    if [[ $CREATE_ESP == y ]]; then
+      ESPP=$(new_part "$DISK" "$RS" $((512 * 2048)) "$GPT_ESP" ef); RS=$((RS + 512 * 2048)); RN=$((RN - 512 * 2048))
+      run mkfs.fat -F32 -n EFI "$ESPP"
+    fi
+    if [[ $CREATE_BOOT == y ]]; then
+      BOOTP=$(new_part "$DISK" "$RS" $((1024 * 2048)) "$GPT_LINUX" 83); RS=$((RS + 1024 * 2048)); RN=$((RN - 1024 * 2048))
+    fi
+    ROOTP=$(new_part "$DISK" "$RS" "$RN" "$GPT_LINUX" 83)
+  fi
+  if [[ $MODE == 4 || $MODE == 5 ]]; then
+    [[ $FW == bios && $(pttype "$DISK") == gpt ]] && ! lsblk -lnpo PARTTYPE "$DISK" | grep -qi "$GPT_BIOS" && die "no BIOS boot partition on $DISK"
+    run wipefs -af "$ROOTP"
+  fi
+  NEW_BOOT_FS=ext4
+fi
+[[ -b $ROOTP ]] || die "root partition missing"
+info "Kestrel root: $ROOTP ($(gib "$(bytes "$ROOTP")"))"
+
+if [[ $ENCRYPT == y ]]; then
+  say "encrypting $ROOTP"
+  printf '%s' "$LUKS_PASS" | cryptsetup luksFormat --type luks2 --batch-mode "$ROOTP" - >> "$LOG" 2>&1 || die "luksFormat failed"
+  printf '%s' "$LUKS_PASS" | cryptsetup open "$ROOTP" cryptroot - >> "$LOG" 2>&1 || die "cryptsetup open failed"
+  ROOTDEV=/dev/mapper/cryptroot
+else
+  ROOTDEV=$ROOTP
+fi
+
+step "Formatting"
+if [[ -n $BOOTP ]]; then
+  if [[ $NEW_BOOT_FS == vfat ]]; then run mkfs.fat -F32 -n EFI "$BOOTP"; else run mkfs.ext4 -F -L boot "$BOOTP"; fi
+fi
+if [[ $FS == btrfs ]]; then
+  run mkfs.btrfs -f -L kestrel "$ROOTDEV"
+  run mount "$ROOTDEV" "$MNT"
+  for sv in @ @home @log @pkg; do run btrfs subvolume create "$MNT/$sv"; done
+  run umount "$MNT"
+  BOPT=noatime,compress=zstd:1
+  run mount -o "$BOPT,subvol=@" "$ROOTDEV" "$MNT"
+  run mkdir -p "$MNT"/{home,var/log,var/cache/pacman/pkg}
+  run mount -o "$BOPT,subvol=@home" "$ROOTDEV" "$MNT/home"
+  run mount -o "$BOPT,subvol=@log" "$ROOTDEV" "$MNT/var/log"
+  run mount -o "$BOPT,subvol=@pkg" "$ROOTDEV" "$MNT/var/cache/pacman/pkg"
+else
+  run mkfs.ext4 -F -L kestrel "$ROOTDEV"
+  run mount "$ROOTDEV" "$MNT"
+fi
+run mkdir -p "$MNT/boot"
+[[ -n $BOOTP ]] && run mount "$BOOTP" "$MNT/boot"
+if [[ -n $ESPP ]]; then run mkdir -p "$MNT/efi"; run mount "$ESPP" "$MNT/efi"; fi
+
+step "Installing packages (this takes a while)"
+PKGS=(base linux linux-firmware linux-headers "${UCODE[@]}" "${GPU_PKGS[@]}" kestrel-base "${EXTRA[@]}")
+[[ $FS == btrfs ]] && PKGS+=(btrfs-progs)
+[[ $BOOTLOADER == grub ]] && PKGS+=(grub os-prober ntfs-3g)
+[[ $FW == uefi ]] && PKGS+=(efibootmgr)
+info "${PKGS[*]}"
+pacman -Sy --noconfirm archlinux-keyring >> "$LOG" 2>&1 || true
+pacstrap -C "$KREPO_CONF" -K "$MNT" "${PKGS[@]}" 2>&1 | tee -a "$LOG" | grep -E --line-buffered '^(::|error|warning)|installing' | sed -u 's/^/   /'
+[[ ${PIPESTATUS[0]} -eq 0 ]] || die "pacstrap failed"
+genfstab -U "$MNT" >> "$MNT/etc/fstab"
+
+step "Configuring"
+ROOT_UUID=$(blkid -s UUID -o value "$ROOTP")
+if [[ $ENCRYPT == y ]]; then CMDROOT="rd.luks.name=$ROOT_UUID=cryptroot root=/dev/mapper/cryptroot"
+else CMDROOT="root=UUID=$ROOT_UUID"; fi
+[[ $FS == btrfs ]] && CMDROOT+=" rootflags=subvol=@"
+[[ $NVIDIA == y ]] && CMDROOT+=" nvidia_drm.modeset=1"
+QUIET="quiet splash loglevel=3 rd.udev.log_level=3 systemd.show_status=auto vt.global_cursor_default=0"
+GRUB_TARGET=$([[ $FW == uefi ]] && echo x86_64-efi || echo i386-pc)
+DUALBOOT=$([[ $MODE == 1 ]] && echo n || echo y)
+
+export HOSTNAME TZ LOCALE KEYMAP USERNAME ROOT_LOCK FW DISK CMDROOT QUIET ENCRYPT DEBIAN_LAYER AUTOLOGIN
+export BOOTLOADER GRUB_TARGET DUALBOOT USER_PASS ROOT_PASS="${ROOT_PASS:-}"
+arch-chroot "$MNT" /bin/bash -e >> "$LOG" 2>&1 <<'CHROOT' || die "configuration failed"
+ln -sf "/usr/share/zoneinfo/$TZ" /etc/localtime
+hwclock --systohc || true
+sed -i "s/^#\(${LOCALE} \)/\1/" /etc/locale.gen
+grep -q '^en_US.UTF-8 ' /etc/locale.gen || sed -i 's/^#\(en_US.UTF-8 \)/\1/' /etc/locale.gen
+locale-gen
+echo "LANG=$LOCALE" > /etc/locale.conf
+echo "KEYMAP=$KEYMAP" > /etc/vconsole.conf
+echo "$HOSTNAME" > /etc/hostname
+cat > /etc/hosts <<EOF
+127.0.0.1 localhost
+::1       localhost
+127.0.1.1 $HOSTNAME.localdomain $HOSTNAME
+EOF
+
+useradd -m -G wheel,video,audio,input,storage -s /bin/bash "$USERNAME"
+echo "$USERNAME:$USER_PASS" | chpasswd
+if [[ $ROOT_LOCK == y ]]; then passwd -l root; else echo "root:$ROOT_PASS" | chpasswd; fi
+echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/10-wheel
+chmod 440 /etc/sudoers.d/10-wheel
+
+sed -i -e 's/^#Color/Color/' -e 's/^#\?ParallelDownloads.*/ParallelDownloads = 5/' -e '/^ILoveCandy/d' /etc/pacman.conf
+
+hooks="base systemd plymouth autodetect microcode modconf kms keyboard sd-vconsole block"
+[[ $ENCRYPT == y ]] && hooks+=" sd-encrypt"
+hooks+=" filesystems fsck"
+sed -i "s/^HOOKS=.*/HOOKS=($hooks)/" /etc/mkinitcpio.conf
+plymouth-set-default-theme kestrel
+printf '[Daemon]\nTheme=kestrel\nShowDelay=0\n' > /etc/plymouth/plymouthd.conf
+mkinitcpio -P
+
+if [[ $BOOTLOADER == systemd-boot ]]; then
+  bootctl install
+  cat > /boot/loader/loader.conf <<EOF
+default kestrel.conf
+timeout 0
+console-mode keep
+editor no
+EOF
+  cat > /boot/loader/entries/kestrel.conf <<EOF
+title   Kestrel Linux
+linux   /vmlinuz-linux
+initrd  /initramfs-linux.img
+options $CMDROOT rw $QUIET
+EOF
+  cat > /boot/loader/entries/kestrel-fallback.conf <<EOF
+title   Kestrel Linux (fallback, verbose)
+linux   /vmlinuz-linux
+initrd  /initramfs-linux-fallback.img
+options $CMDROOT rw
+EOF
+  systemctl enable systemd-boot-update.service
+else
+  if [[ $GRUB_TARGET == x86_64-efi ]]; then
+    grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=Kestrel --recheck
+  else
+    grub-install --target=i386-pc --recheck "$DISK"
+  fi
+  set_grub() { if grep -q "^#\?$1=" /etc/default/grub; then sed -i "s|^#\?$1=.*|$1=$2|" /etc/default/grub; else echo "$1=$2" >> /etc/default/grub; fi; }
+  set_grub GRUB_DISTRIBUTOR '"Kestrel"'
+  set_grub GRUB_CMDLINE_LINUX_DEFAULT "\"$QUIET\""
+  set_grub GRUB_CMDLINE_LINUX "\"$CMDROOT\""
+  if [[ $DUALBOOT == y ]]; then
+    set_grub GRUB_TIMEOUT 5
+    set_grub GRUB_TIMEOUT_STYLE menu
+    set_grub GRUB_DISABLE_OS_PROBER false
+    set_grub GRUB_DEFAULT saved
+    set_grub GRUB_SAVEDEFAULT true
+  else
+    set_grub GRUB_TIMEOUT 0
+    set_grub GRUB_TIMEOUT_STYLE hidden
+  fi
+  set_grub GRUB_GFXMODE auto
+  cp /usr/share/kestrel/wallpaper.png /boot/grub/kestrel.png
+  set_grub GRUB_BACKGROUND '"/boot/grub/kestrel.png"'
+  set_grub GRUB_COLOR_NORMAL '"light-gray/black"'
+  set_grub GRUB_COLOR_HIGHLIGHT '"black/light-gray"'
+
+  if [[ $GRUB_TARGET == x86_64-efi && $DUALBOOT == y ]]; then
+    esp_uuid=$(findmnt -no UUID /efi)
+    {
+      echo '#!/bin/sh'
+      echo 'exec tail -n +3 $0'
+      for f in /efi/EFI/*/*.efi /efi/EFI/*/*.EFI; do
+        [ -f "$f" ] || continue
+        dir=$(basename "$(dirname "$f")")
+        case ${dir,,} in kestrel|microsoft|boot|tools) continue ;; esac
+        case ${f,,} in *shim*|*/mm*.efi|*/fb*.efi) continue ;; esac
+        rel=${f#/efi}
+        printf 'menuentry "%s (%s)" {\n  insmod part_gpt\n  insmod fat\n  insmod chain\n  search --no-floppy --fs-uuid --set=root %s\n  chainloader %s\n}\n' \
+          "$dir" "$(basename "$f")" "$esp_uuid" "$rel"
+      done
+    } > /etc/grub.d/35_kestrel_other_loaders
+    chmod 755 /etc/grub.d/35_kestrel_other_loaders
+  fi
+  grub-mkconfig -o /boot/grub/grub.cfg
+fi
+
+cat > /etc/systemd/zram-generator.conf <<EOF
+[zram0]
+zram-size = min(ram / 2, 8192)
+compression-algorithm = zstd
+EOF
+
+systemctl enable NetworkManager lightdm bluetooth systemd-timesyncd fstrim.timer
+if [[ $DEBIAN_LAYER == y ]]; then
+  mkdir -p /var/lib/kestrel && touch /var/lib/kestrel/.init-debian
+  systemctl enable kestrel-debian-init.service
+fi
+if [[ $AUTOLOGIN == y ]]; then
+  groupadd -rf autologin; gpasswd -a "$USERNAME" autologin
+  printf '[Seat:*]\nautologin-user=%s\nautologin-session=awesome\n' "$USERNAME" > /etc/lightdm/lightdm.conf.d/60-autologin.conf
+fi
+
+/usr/lib/kestrel/apply-branding
+cp /usr/share/kestrel/motd /etc/motd
+sudo -u "$USERNAME" LC_ALL=C xdg-user-dirs-update || true
+CHROOT
+
+unset USER_PASS ROOT_PASS LUKS_PASS
+step "Done"
+echo -e "   ${GRN}Kestrel Linux is installed.${R}"
+[[ $DUALBOOT == y ]] && echo -e "   The boot menu shows Kestrel and your other systems for 5 seconds at startup."
+echo -e "   Remove the install medium and reboot. Log in as ${B}$USERNAME${R}."
+echo -e "   ${DIM}Super+Enter terminal · Super+D apps · Super+S all shortcuts · kes --help${R}"
+echo
+if yesno "reboot now?" y; then
+  umount -R "$MNT"; [[ $ENCRYPT == y ]] && cryptsetup close cryptroot
+  reboot
+fi

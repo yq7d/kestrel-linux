@@ -1,0 +1,26 @@
+pkgname=kestrel-base
+pkgver=1.0.$(git -C "$startdir" rev-list --count HEAD 2>/dev/null || echo 0)
+pkgrel=1
+pkgdesc='Kestrel Linux: kes package manager, branding, boot splash and the default desktop'
+arch=('any')
+license=('MIT')
+install=kestrel-base.install
+depends=(
+  sudo base-devel git python pacman-contrib bubblewrap debootstrap debian-archive-keyring
+  plymouth lightdm lightdm-gtk-greeter
+  xorg-server xorg-xinit xorg-xrandr xorg-xset awesome kitty rofi pcmanfm gvfs
+  flameshot xss-lock i3lock polkit-gnome xdg-user-dirs xdg-utils
+  networkmanager network-manager-applet nm-connection-editor
+  pipewire pipewire-pulse wireplumber libpulse pavucontrol brightnessctl playerctl
+  bluez bluez-utils
+  fastfetch ttf-jetbrains-mono noto-fonts noto-fonts-emoji adwaita-icon-theme gnome-themes-extra
+  bash-completion man-db nano zram-generator fwupd
+)
+optdepends=('firefox: default web browser (Super+B)')
+backup=('etc/lightdm/lightdm.conf.d/50-kestrel.conf')
+
+package() {
+  cp -a --no-preserve=ownership "$startdir/../../src/." "$pkgdir/"
+  chmod 755 "$pkgdir"/usr/bin/kes "$pkgdir"/usr/local/bin/pacman "$pkgdir"/usr/lib/kestrel/{deb-run,deb-init,deb-export,apply-branding,splash-setup}
+  install -dm755 "$pkgdir"/var/lib/kestrel "$pkgdir"/opt/kestrel/debian/bin
+}

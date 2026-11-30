@@ -1,0 +1,39 @@
+configuration {
+  modi: "drun,run,window";
+  show-icons: false;
+  display-drun: "apps";
+  display-run: "run";
+  display-window: "windows";
+  drun-display-format: "{name}";
+  font: "JetBrains Mono Medium 10";
+}
+
+* {
+  bg: #0e0f11; bg2: #16181b; fg: #e8dcc4; fg2: #5b6470; ac: #c8642a;
+  background-color: transparent;
+  text-color: @fg;
+}
+
+window {
+  width: 480px;
+  background-color: @bg;
+  border: 1px;
+  border-color: @ac;
+  border-radius: 0;
+}
+
+mainbox { padding: 0; children: [ inputbar, listview ]; }
+
+inputbar {
+  background-color: @bg2;
+  padding: 10px 12px;
+  spacing: 10px;
+  children: [ prompt, entry ];
+}
+prompt { text-color: @ac; }
+entry { placeholder: "search"; placeholder-color: @fg2; }
+
+listview { lines: 9; padding: 6px 0; scrollbar: false; }
+element { padding: 6px 12px; }
+element selected { background-color: @ac; text-color: @bg; }
+element-text { text-color: inherit; }

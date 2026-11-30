@@ -1,0 +1,51 @@
+#!/bin/bash
+set -euo pipefail
+ROOT=/var/lib/kestrel/debian
+DEBPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games
+
+[[ -x $ROOT/usr/bin/apt-get ]] || { echo "deb-run: Debian layer missing, run: kes debian init" >&2; exit 1; }
+[[ $# -gt 0 ]] || { echo "usage: deb-run [--root] <command> [args...]" >&2; exit 2; }
+
+if [[ $1 == --root ]]; then
+  shift
+  [[ $EUID -eq 0 ]] || exec sudo "$0" --root "$@"
+  exec bwrap \
+    --bind "$ROOT" / \
+    --dev /dev --proc /proc --tmpfs /tmp \
+    --ro-bind /sys /sys \
+    --ro-bind-try /etc/resolv.conf /etc/resolv.conf \
+    --ro-bind-try /etc/hosts /etc/hosts \
+    --setenv PATH "$DEBPATH" \
+    --setenv DEBIAN_FRONTEND "${DEBIAN_FRONTEND:-readline}" \
+    --setenv HOME /root \
+    --setenv LANG C.UTF-8 \
+    --die-with-parent \
+    -- "$@"
+fi
+
+args=(
+  --ro-bind "$ROOT" /
+  --dev-bind /dev /dev
+  --proc /proc
+  --ro-bind /sys /sys
+  --bind /tmp /tmp
+  --bind /run /run
+  --bind /home /home
+  --bind-try /media /media
+  --bind-try /mnt /mnt
+  --bind-try /run/media /run/media
+  --ro-bind-try /etc/resolv.conf /etc/resolv.conf
+  --ro-bind-try /etc/hosts /etc/hosts
+  --ro-bind-try /etc/hostname /etc/hostname
+  --ro-bind-try /etc/localtime /etc/localtime
+  --ro-bind-try /etc/machine-id /etc/machine-id
+  --ro-bind /etc/passwd /etc/passwd
+  --ro-bind /etc/group /etc/group
+  --ro-bind-try /usr/share/fonts /usr/local/share/fonts
+  --ro-bind-try /usr/share/icons /usr/local/share/icons
+  --ro-bind-try /usr/share/themes /usr/local/share/themes
+  --setenv PATH "$DEBPATH"
+  --die-with-parent
+)
+[[ -d $PWD ]] && args+=(--chdir "$PWD")
+exec bwrap "${args[@]}" -- "$@"

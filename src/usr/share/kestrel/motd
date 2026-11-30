@@ -1,0 +1,5 @@
+
+  Welcome to Kestrel Linux.
+  kes install <pkg>   install from Arch, the AUR or Debian
+  kes update          update everything
+

@@ -1,0 +1,14 @@
+[Unit]
+Description=Set up the Kestrel Debian layer (first boot)
+ConditionPathExists=/var/lib/kestrel/.init-debian
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/kestrel/deb-init
+ExecStartPost=/usr/bin/rm -f /var/lib/kestrel/.init-debian
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

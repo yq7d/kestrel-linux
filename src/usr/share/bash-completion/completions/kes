@@ -1,0 +1,12 @@
+_kes() {
+  local cur=${COMP_WORDS[COMP_CWORD]} cmd=${COMP_WORDS[1]}
+  if [[ $COMP_CWORD -eq 1 ]]; then
+    COMPREPLY=($(compgen -W "install remove update search info where list clean debian help" -- "$cur")); return
+  fi
+  case $cmd in
+    remove|rm) COMPREPLY=($(compgen -W "$(pacman -Qq) $(ls /var/lib/kestrel/exports 2>/dev/null | sed 's/\.list$//')" -- "$cur")) ;;
+    install|i|info|where) COMPREPLY=($(compgen -W "--arch --aur --deb --yes $(pacman -Slq 2>/dev/null)" -- "$cur")) ;;
+    debian) COMPREPLY=($(compgen -W "init shell status reset" -- "$cur")) ;;
+  esac
+}
+complete -F _kes kes

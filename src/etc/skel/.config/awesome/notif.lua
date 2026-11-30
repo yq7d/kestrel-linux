@@ -1,0 +1,14 @@
+naughty.config.padding = dpi(8)
+naughty.config.spacing = dpi(6)
+naughty.config.defaults.position = 'top_right'
+naughty.config.defaults.timeout = 5
+naughty.config.defaults.margin = beautiful.notification_margin
+naughty.config.defaults.border_width = beautiful.notification_border_width
+naughty.config.defaults.border_color = beautiful.notification_border_color
+naughty.config.defaults.bg = beautiful.notification_bg
+naughty.config.defaults.fg = beautiful.notification_fg
+naughty.config.defaults.shape = gears.shape.rectangle
+naughty.config.presets.critical.bg = beautiful.bg2
+naughty.config.presets.critical.fg = beautiful.fg
+naughty.config.presets.critical.border_color = beautiful.err
+naughty.config.presets.critical.timeout = 0

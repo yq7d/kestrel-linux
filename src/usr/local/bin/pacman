@@ -1,0 +1,31 @@
+#!/bin/bash
+real=/usr/bin/pacman
+[[ -n ${KES_PACMAN:-} || ! -t 0 || ! -t 1 ]] && exec "$real" "$@"
+p=$PPID
+for _ in 1 2 3 4; do
+  c=$(cat "/proc/$p/comm" 2>/dev/null) || break
+  case $c in makepkg|kes|pacstrap|checkupdates|paccache|pacdiff) exec "$real" "$@" ;; esac
+  p=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null) || break
+  [[ $p -gt 1 ]] || break
+done
+
+op=${1:-}
+shift || true
+args="$*"
+case $op in
+  -Syu*|-Syyu*|-Suy*|-Su*) try="kes update" ;;
+  -Ss*)                    try="kes search $args" ;;
+  -Si*)                    try="kes info $args" ;;
+  -S*)                     try="kes install $args" ;;
+  -R*)                     try="kes remove $args" ;;
+  -U*)                     try="kes install $args" ;;
+  -Qo*)                    try="kes owns $args" ;;
+  -Ql*)                    try="kes files $args" ;;
+  -Qi*)                    try="kes info $args" ;;
+  -Sc*|-Scc*)              try="kes clean" ;;
+  -Q*)                     try="kes list" ;;
+  *)                       try="kes --help" ;;
+esac
+printf '\e[38;5;166mkes\e[0m \e[1;33m::\e[0m on Kestrel, packages are managed with kes. Try:\n\n    %s\n\n' "$try" >&2
+printf '   (the real pacman is still there for emergencies: kes pacman %s)\n' "$op${args:+ $args}" >&2
+exit 1
